@@ -40,7 +40,10 @@ def main():
     ap.add_argument("--epochs", type=int, default=60)
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--batch", type=int, default=16)
-    ap.add_argument("--device", default="0")
+    ap.add_argument("--device", default=None,
+                    help="default auto-picks: cuda if present, else Apple 'mps', else cpu. "
+                         "mps/cpu are for smoke tests ONLY -- seed sigma is 0.018-0.056, so a "
+                         "run you intend to BELIEVE needs a GPU and >=3 seeds.")
     ap.add_argument("--workers", type=int, default=8,
                     help="dataloader workers. This box has 4 cores, so ultralytics' default of 8 "
                          "is already oversubscribed; drop it to 2-3 when something else needs CPU "
@@ -81,6 +84,12 @@ def main():
 
     # absolute, so ultralytics doesn't nest it under its own settings runs_dir
     args.project = os.path.abspath(args.project)
+
+    if args.device is None:
+        import torch
+        args.device = (0 if torch.cuda.is_available()
+                       else "mps" if torch.backends.mps.is_available() else "cpu")
+        print(f"=== device: {args.device} (auto) ===")
 
     # Spectrograms are not photographs: a burst's identity is its
     # time-frequency shape, so the geometric augmentations that help on COCO

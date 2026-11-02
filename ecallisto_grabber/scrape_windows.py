@@ -83,7 +83,7 @@ def run(
     groups = list(filtered.groupby(["station", "date"]))
     print(f"{len(groups)} distinct (station, date) pairs to fetch; {len(done)} already done")
 
-    n_run, day_times, n_win, n_box = 0, [], 0, 0
+    n_run, day_times, n_win, n_box, n_fail = 0, [], 0, 0, 0
     for (station, date_str), rows in groups:
         if (station, date_str) in done:
             continue
@@ -95,16 +95,28 @@ def run(
         print(f"\n[{n_run + 1}] {station} {date_str} -- {len(rows)} cataloged event(s)")
 
         t0 = time.monotonic()
-        station_day = fetch_station_day(station, y, m, d)
-        if station_day is None:
+        # One station-day must not take the run down with it: a transient DNS
+        # or connection failure outlives _get_with_retry's 3 attempts, and a
+        # full scrape is 9-18 hours. Log it and move on -- the day stays out of
+        # windows.csv, so re-running picks it up.
+        try:
+            station_day = fetch_station_day(station, y, m, d)
+            if station_day is None:
+                n_run += 1
+                continue
+
+            all_day = exploded[(exploded["station"] == station) & (exploded["date"] == date_str)]
+            win_meta, box_meta = extract_windows_for_day(
+                station_day, rows, all_day, out_dir,
+                corrections=corrections, context_slots=context_slots,
+            )
+        except Exception as exc:
+            print(f"  !! {station} {date_str} FAILED ({type(exc).__name__}: {exc}); "
+                  f"skipping, re-run to retry")
+            n_fail += 1
             n_run += 1
             continue
 
-        all_day = exploded[(exploded["station"] == station) & (exploded["date"] == date_str)]
-        win_meta, box_meta = extract_windows_for_day(
-            station_day, rows, all_day, out_dir,
-            corrections=corrections, context_slots=context_slots,
-        )
         append_csv(win_meta, windows_csv)
         append_csv(box_meta, boxes_csv)
 
@@ -121,6 +133,8 @@ def run(
         print(f"\nTiming: n={len(day_times)}, mean={np.mean(day_times):.1f}s, "
               f"median={np.median(day_times):.1f}s per station-day")
         print(f"Saved {n_win} windows / {n_box} boxes this run")
+    if n_fail:
+        print(f"{n_fail} station-day(s) failed and were skipped -- re-run to retry them")
         remaining = len(groups) - len(done) - len(day_times)
         if remaining > 0:
             print(f"Extrapolated for the {remaining} remaining station-days: "
