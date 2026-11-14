@@ -5,7 +5,7 @@ Consolidated from `PHASE1_RESULTS.md`, `TRAINING_PLAN.md`, `OVERNIGHT_PLAN.md` a
 conclusions were overturned along the way**. Process detail and debugging history
 stay in the original documents — see `README.md` for the map.
 
-Data as of 2026-08-16; section 7 added 2026-11-14.
+Data as of 2026-08-16; sections 7-9 added 2026-11-14.
 
 ---
 
@@ -59,6 +59,13 @@ cluster). It raises F1 from 0.335 to **0.566** and drops false alarms from
 it keeps the most *confident* box in a cluster, not the best-placed one.
 
 ### 2. The ceiling is the labels, not the model — the key methodological result
+
+> **Superseded for the current dataset.** The 0.485 figure below is the ceiling
+> for *catalog-timed* labels, and it was re-measured at 47.7% on a larger
+> sample in section 8. The dataset trained on today is 89% hand-corrected, so
+> its ceiling is ~0.80 and the numbers in section 7 are nowhere near it. The
+> reasoning in this section is unchanged and still the right way to read an AP
+> number; only the headline value has moved.
 
 Boxes span the full frequency height, so IoU is determined entirely by the time
 axis: two equal-width intervals offset by `d` have `IoU=(w−d)/(w+d)`, and
@@ -283,6 +290,8 @@ data that is not needed.**
 - **Type V is an imbalance problem.** Its errors are overwhelmingly V→III
   (7, 2, 7 across seeds) against 585 Type III vs 43 Type V training boxes.
   Class-weighted loss or oversampling is the indicated fix.
+  **→ Tested in section 9 and falsified: oversampling to full balance leaves
+  the V→III error count unchanged and costs AP and F1 elsewhere.**
 - **Type II is a localisation problem, not a detection problem.** 62%
   detection but a median |Δt| of 69 s, against Type III's 6.0 s. Type II are
   slow-drift events with diffuse onsets, so the onset *label* itself is
@@ -306,6 +315,140 @@ smoke test time out at 30 minutes with the A40 idle, ~13 min/epoch. Staging a
 single tar to the compute node's local SSD (`detection/stage_tar.sbatch` +
 the staging block in `detection/train_greatlakes.sbatch`) took epoch time to
 **32 s**, a ~24× speedup, and per-seed wall time to 21–29 min.
+
+### 8. The label ceiling was recomputed and no longer binds — and there is now a test set
+
+**The ceiling (`detection/label_ceiling.py`).** Section 2's bound of AP@0.50
+≤ 0.485 assumed every label carried the catalog's timing error. Section 7's
+detector scored 0.489, above a bound that is supposed to be unreachable — the
+bound was stale, not wrong.
+
+The catalog error itself is re-measured directly, with no simulation: 834 boxes
+have both a catalog time (review leaves `event_start_time` untouched) and a
+hand-corrected box, so for each one the label the pipeline *would* have written
+from catalog times alone is rebuilt and scored against the corrected box.
+
+| | Catalog-sourced label |
+|---|---|
+| median IoU vs corrected box | 0.467 |
+| IoU ≥ 0.30 | 70.0% |
+| **IoU ≥ 0.50** | **47.7%** |
+| IoU ≥ 0.75 | 21.6% |
+| IoU ≥ 0.95 | 1.4% |
+
+47.7% on the merged 834-box set reproduces section 2's 48.5% on Arecibo alone,
+which is a useful consistency check on both. Per class, Type III is the worst
+(median IoU 0.429, 42.4% at IoU 0.50) and Type II and V are better (0.591 /
+0.599) — their boxes are wider, and IoU ≥ 0.5 needs only `d ≤ w/3`.
+
+But **89% of this dataset's training boxes and 83% of its val boxes are now
+hand-corrected or gap-confirmed**, not catalog-timed. Weighting the measured
+catalog hit rate by that mix:
+
+| Split | Boxes | Hand-corrected | AP@0.50 ceiling | × 0.88 human repeatability |
+|---|---|---|---|---|
+| train | 754 | 88.9% | 0.942 | 0.829 |
+| val | 249 | 83.5% | 0.914 | **0.804** |
+
+**The operative ceiling is ~0.80, not 0.485.** Section 7's 0.489 is therefore
+not near any label-imposed limit — there is roughly 0.3 AP of headroom, and
+model capacity and training data are back to being the binding constraints.
+The 0.485 figure should not be quoted for this dataset; it still describes a
+catalog-labelled one.
+
+**The test set (`detection/choose_test_days.py`).** The val split had scored
+six configurations, so it was doing model selection and reporting at once.
+A test split is now carved out **of train**, by whole station-day, leaving val
+byte-identical so every number above stays comparable:
+
+| Split | Windows | Boxes (II / III / V) |
+|---|---|---|
+| train | 9,044 | 627 (123 / 462 / 42) |
+| val | 783 | 249 (26 / 199 / 24) |
+| **test** | **561** | **127 (3 / 123 / 1)** |
+
+The budget is deliberately Type III-only. 67 Type V boxes exist in total; a
+test budget big enough to measure Type V would take a quarter of them out of
+training, and Type V is already the weak class. **So the test set measures
+class-agnostic detection and Type III, and its Type II / V figures (3 and 1
+box) are not readable.** That is a limitation of the corpus, not of the split.
+
+Train shrinks by 153 boxes, so **anything trained from here cannot be compared
+to section 7's numbers** — the baseline has to be re-run on the reduced train
+set alongside any new arm. `evaluate.py --split test` exists but should be read
+once, at the end.
+
+
+### 9. Oversampling does not fix Type V — the constraint is unique examples, not sampling frequency
+
+Section 7 read Type V's errors (overwhelmingly V→III, against 11× more Type III
+boxes) as a class-imbalance signature and named class-weighted loss or
+oversampling as the indicated fix. **That hypothesis is wrong.**
+
+ultralytics exposes no per-class loss weight, so the lever tested was sampling
+frequency: `detection/oversample_rare.py` hardlinks duplicate training windows
+until a window's rarest class approaches the commonest, capped by
+`--max-factor`. Three arms, 3 seeds each, all on the post-test-split train set,
+scored on val.
+
+| Train boxes | II | III | V |
+|---|---|---|---|
+| baseline | 123 | 462 | 42 |
+| 4× cap | 492 | 492 | 168 |
+| 11× cap (full balance) | 513 | 506 | 462 |
+
+| Metric | baseline | 4× | 11× |
+|---|---|---|---|
+| **V AP@0.50** | 0.363 ± 0.071 | 0.318 ± 0.106 | 0.365 ± 0.035 |
+| **V detection** | 43% ± 12.1 | 42% ± 11.2 | 45% ± 2.3 |
+| **V class-recall** | 55.7% ± 7.5 | 54.7% ± 18.2 | 58.7% ± 6.0 |
+| II detection | 76% ± 8.3 | 68% ± 12.3 | 64% ± 1.7 |
+| III class-recall | 96.3% ± 2.1 | 98.0% ± 0.0 | 91.3% ± 8.1 |
+| micro typing | 91.5% ± 1.0 | 92.8% ± 1.9 | 87.4% ± 5.6 |
+| class-agn AP@0.30 | 0.604 ± 0.010 | 0.552 ± 0.034 | 0.524 ± 0.050 |
+| class-agn AP@0.50 | 0.440 ± 0.026 | 0.421 ± 0.039 | 0.393 ± 0.038 |
+| class-agn F1 | 0.593 ± 0.017 | 0.591 ± 0.029 | 0.562 ± 0.017 |
+
+**Type V does not move** — at most +1.7 detection points at full balance, well
+inside seed noise. **Everything else degrades monotonically** with the
+duplication factor, and the class-agnostic AP and F1 losses at 11× exceed the
+pooled seed σ. Confusion counts summed over seeds, `true → [II, III, V, missed]`:
+
+| | baseline | 4× | 11× |
+|---|---|---|---|
+| II | [53, 2, 7, 16] | [46, 5, 4, 23] | [42, 7, 4, 25] |
+| III | [2, 461, **16**, 118] | [3, 486, **6**, 102] | [4, 434, **33**, 126] |
+| V | [5, **19**, 31, 17] | [7, **19**, 30, 16] | [3, **20**, 32, 17] |
+
+The V→III count is **19, 19, 20** — the exact error oversampling was aimed at is
+untouched. What oversampling does instead is push Type III *into* Type V: 16 →
+6 → 33 III→V errors. At 11× the model has simply been taught that Type V is
+common, so it guesses V more often, on Type III boxes.
+
+**Why duplication cannot work here.** Copying a box adds no information. The
+model sees the same ~40 windows more often, under the same augmentations, and
+memorises them; it does not learn what a Type V looks like in general. **The
+binding constraint is 42 *unique* Type V training boxes, and only new examples
+or a genuinely different view of the existing ones can lift it.** Worth trying
+instead, in rough order of expected value: Type V-targeted augmentation
+(time-stretch and frequency-shift, which produce new views rather than copies);
+mining the catalog for unreviewed Type V events and reviewing them, since all
+67 currently known are already used; and a loss-level class weight, which
+needs a patched ultralytics trainer and reweights the gradient without
+reweighting the data.
+
+**Power warning on the null result.** Type V detection has σ ≈ 12 points across
+seeds on 24 val boxes, so the pooled noise is ~16 points. This experiment could
+only have detected a very large effect; a real 5-point gain would be invisible
+here. The strong claim is not "oversampling does nothing" but "oversampling
+buys nothing that outweighs its measured cost to AP, F1 and Type III typing".
+
+**The test split costs real performance, as expected.** The reduced-train
+baseline sits below section 7's full-train run on the same val split: Type V
+detection 43% vs 50%, class-agnostic AP@0.50 0.440 vs 0.453, detection 83% vs
+86%. Losing 153 training boxes is visible, which is why every arm above is
+compared against a re-run baseline rather than against section 7.
+
 
 ## Claims that were falsified or overturned
 
@@ -400,12 +543,13 @@ same check was applied when building the own-station windows (std = 0.294).
 
 Listed explicitly so the results are not read as covering more than they do.
 
-- **No held-out test set.** `best.pt` is selected by early stopping on the
-  validation set, so model selection and reporting share data; the numbers are
-  mildly optimistic. This has got worse, not better: the same val split has now
-  scored six configurations (section 7) and is doing model selection as well as
-  reporting. Station-days that nothing has been tuned against need holding out
-  before any write-up.
+- **Type V has no working fix.** Oversampling is falsified (section 9); the
+  untested candidates are Type V-targeted augmentation, reviewing more catalog
+  Type V events, and a loss-level class weight via a patched trainer.
+- **The test set exists but has never been read** (section 8). Every number in
+  this file is a val number, and val has selected six configurations, so all of
+  them are optimistic by an unknown amount. `evaluate.py --split test` is the
+  one honest read and it has not been spent.
 - **Own-station transfer is zero-shot only** — no fine-tuning was attempted.
   Fine-tuning on part of the 62 windows would likely improve it.
 - **Type III AP remains 0.33–0.42.** The labelling ceiling was located and
@@ -413,9 +557,8 @@ Listed explicitly so the results are not read as covering more than they do.
 - **ASSA's 2,092 Type III boxes are unreviewed** and therefore excluded from
   training (mixing unreviewed labels is a measured negative). The section 7
   dataset uses only the reviewed ASSA subset plus confirmed gap events.
-- **The AP ceiling of section 2 is stale.** It was derived from the catalog's
-  +40 s offset, and section 7's labels are mostly hand-corrected, so the model
-  now scores above it. It needs recomputing from the current boxes.
+- **Section 2's 0.485 ceiling does not apply to this dataset** and has been
+  replaced by ~0.80 (section 8). It still applies to a catalog-labelled one.
 - **The 1,041 `zero_width_default` boxes** are fabricated widths, not measured
   ones, and are still in the label CSVs.
 - **Own-station Type II/V samples are too few** (9 and 2), so the transfer result

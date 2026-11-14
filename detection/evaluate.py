@@ -202,19 +202,27 @@ def main():
                          "classifier (Option 2), because it separates 'found the burst' from "
                          "'got the type right'. Meaningless with --class-agnostic, which "
                          "throws the types away.")
+    ap.add_argument("--split", default="val",
+                    help="which split to score. 'val' is the tuning split and has "
+                         "now scored many configurations, so it reports optimistically; "
+                         "'test' is the held-out split (detection/choose_test_days.py) "
+                         "and should be read ONCE, at the end.")
     ap.add_argument("--window-s", type=float, default=900.0,
                     help="physical duration of one window, for converting normalized "
                          "offsets to seconds and counting false alarms per hour")
     args = ap.parse_args()
 
     root = os.path.dirname(os.path.abspath(args.data))
-    gt = load_gt(os.path.join(root, "labels", "val"))
+    gt = load_gt(os.path.join(root, "labels", args.split))
     classes = CLASSES
     if args.class_agnostic:
         classes = ["burst"]
         gt = {k: [(0, a, b) for _, a, b in v] for k, v in gt.items()}
-    images = sorted(glob.glob(os.path.join(root, "images", "val", "*.png")))
-    print(f"{len(images)} val images, {sum(len(v) for v in gt.values())} ground-truth boxes")
+    images = sorted(glob.glob(os.path.join(root, "images", args.split, "*.png")))
+    if not images:
+        raise SystemExit(f"no images under {root}/images/{args.split}")
+    print(f"{len(images)} {args.split} images, "
+          f"{sum(len(v) for v in gt.values())} ground-truth boxes")
 
     model = YOLO(args.weights)
     preds = {}
@@ -317,7 +325,7 @@ def main():
             if not any(iou_1d(p0, p1, x0, x1) >= args.min_overlap for cc, x0, x1 in g_all if cc == c):
                 total_fa += 1
     hours = len(images) * args.window_s / 3600.0
-    print(f"\nfalse alarms: {total_fa} over {hours:.1f} h of val data = {total_fa/hours:.2f}/h")
+    print(f"\nfalse alarms: {total_fa} over {hours:.1f} h of {args.split} data = {total_fa/hours:.2f}/h")
     print("  (upper bound -- the catalog omits real bursts, so some are correct detections)")
 
     # ---- class confusion -------------------------------------------------

@@ -5,6 +5,11 @@
 #
 #   sbatch --export=ALL,DATA=yolo_single_assa detection/train_greatlakes.sbatch
 #   sbatch --export=ALL,DATA=yolo_multi_assa  detection/train_greatlakes.sbatch
+#   sbatch --export=ALL,DATA=yolo_multi_assa,OVERSAMPLE=4 detection/train_greatlakes.sbatch
+#
+# Every run holds out the test split (detection/test_stems.txt) and reports on
+# val. Score the test split ONCE, at the end, with EVAL_SPLIT=test -- it is the
+# only split nothing has been selected against.
 #
 # Smoke test: --array=0-0 --export=ALL,MODEL=yolov8n.pt,EPOCHS=2,FROZEN=1
 #
@@ -36,7 +41,14 @@ MODEL=${MODEL:-yolov8s.pt}
 EPOCHS=${EPOCHS:-40}
 FROZEN=${FROZEN:-10}
 SEED=${SLURM_ARRAY_TASK_ID:-0}
-NAME=${DATA}_s${SEED}
+OVERSAMPLE=${OVERSAMPLE:-1}      # 1 = off; >1 caps rare-class duplication
+EVAL_SPLIT=${EVAL_SPLIT:-val}    # 'test' is read ONCE, at the end -- see below
+TAG=$([ "$OVERSAMPLE" -gt 1 ] && echo "_os$OVERSAMPLE" || echo "")
+# RUNTAG keeps a new arm from overwriting an existing run dir -- train_yolo.py
+# runs with exist_ok=True, so a name collision silently replaces the weights
+# and results.csv of the run it collides with.
+RUNTAG=${RUNTAG:-}
+NAME=${DATA}${TAG}${RUNTAG}_s${SEED}
 LOCAL=/tmp/mdp-${SLURM_JOB_ID:-$$}
 
 module load python/3.11.5 cuda
@@ -62,6 +74,29 @@ time tar xf "$SCRATCH/datasets.tar" -C "$LOCAL"
 rm -rf "$LOCAL/yolo_multi_assa/images"
 cp -al "$LOCAL/yolo_single_assa/images" "$LOCAL/yolo_multi_assa/images"
 sed -i "1s|^path:.*|path: $LOCAL/$DATA|" "$LOCAL/$DATA/data.yaml"
+
+# The tar predates the held-out test split, and repacking it is a 55-minute
+# GPFS job, so the split is applied here from a list of window stems instead --
+# a 20 KB text file in the repo rather than 2 GB of moved image data. Whole
+# station-days, chosen by detection/choose_test_days.py.
+if [ -f detection/test_stems.txt ] && [ ! -d "$LOCAL/$DATA/images/test" ]; then
+    mkdir -p "$LOCAL/$DATA/images/test" "$LOCAL/$DATA/labels/test"
+    while read -r stem; do
+        [ -n "$stem" ] || continue
+        mv -f "$LOCAL/$DATA/images/train/$stem.png" "$LOCAL/$DATA/images/test/" 2>/dev/null
+        mv -f "$LOCAL/$DATA/labels/train/$stem.txt" "$LOCAL/$DATA/labels/test/" 2>/dev/null
+    done < detection/test_stems.txt
+    grep -q '^test:' "$LOCAL/$DATA/data.yaml" || \
+        sed -i '/^val:/a test: images/test' "$LOCAL/$DATA/data.yaml"
+    n_test=$(find "$LOCAL/$DATA/images/test" -name '*.png' | wc -l)
+    echo "test split: $n_test windows held out of train"
+    # the list was built against this dataset, so a short move means the staged
+    # copy is not the dataset the list was made from
+    if [ "$n_test" -lt 500 ]; then
+        echo "FATAL: only $n_test test windows moved -- stem list does not match this dataset"
+        exit 1
+    fi
+fi
 echo "staged: $(find "$LOCAL/$DATA/images" -name '*.png' | wc -l) images"
 
 # Guard the failure above, which produced a full set of plausible-looking but
@@ -84,6 +119,13 @@ if [ "$n_cls" -ne "$n_names" ]; then
 fi
 df -h /tmp | tail -1
 
+# Rare-class oversampling: Type V errors are almost all V->III against ~11x
+# more Type III boxes, and ultralytics exposes no per-class loss weight, so
+# sampling frequency is the lever. Hardlinks, train split only.
+if [ "$OVERSAMPLE" -gt 1 ]; then
+    python detection/oversample_rare.py "$LOCAL/$DATA" --max-factor "$OVERSAMPLE"
+fi
+
 python detection/train_yolo.py "$LOCAL/$DATA/data.yaml" \
     --name "$NAME" \
     --project "$SCRATCH/runs" \
@@ -103,7 +145,7 @@ python detection/plot_training.py "$SCRATCH/runs/${NAME}"* \
 
 echo "=== eval: $NAME ==="
 python detection/evaluate.py "$SCRATCH/runs/$NAME/weights/best.pt" \
-    "$LOCAL/$DATA/data.yaml" --imgsz 640 --conf 0.05 --maxconf \
+    "$LOCAL/$DATA/data.yaml" --imgsz 640 --conf 0.05 --maxconf --split "$EVAL_SPLIT" \
     $( [ "$DATA" = yolo_single_assa ] && echo --class-agnostic || echo --confusion )
 
 # class-agnostic too for a multi-class run: detection skill has to be read
@@ -112,5 +154,6 @@ python detection/evaluate.py "$SCRATCH/runs/$NAME/weights/best.pt" \
 if [ "$DATA" != yolo_single_assa ]; then
     echo "=== eval (class-agnostic): $NAME ==="
     python detection/evaluate.py "$SCRATCH/runs/$NAME/weights/best.pt" \
-        "$LOCAL/$DATA/data.yaml" --imgsz 640 --conf 0.05 --maxconf --class-agnostic
+        "$LOCAL/$DATA/data.yaml" --imgsz 640 --conf 0.05 --maxconf --class-agnostic \
+        --split "$EVAL_SPLIT"
 fi
