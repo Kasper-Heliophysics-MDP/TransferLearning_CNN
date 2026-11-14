@@ -116,3 +116,6 @@ checkpoints/
 # OS / editor
 .DS_Store
 .ipynb_checkpoints/
+
+# editor/tool state, not project code
+.serena/

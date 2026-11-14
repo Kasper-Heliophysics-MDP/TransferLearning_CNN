@@ -5,7 +5,7 @@ Consolidated from `PHASE1_RESULTS.md`, `TRAINING_PLAN.md`, `OVERNIGHT_PLAN.md` a
 conclusions were overturned along the way**. Process detail and debugging history
 stay in the original documents — see `README.md` for the map.
 
-Data as of 2026-08-16.
+Data as of 2026-08-16; section 7 added 2026-11-14.
 
 ---
 
@@ -207,6 +207,106 @@ genuinely not need to.
 
 ---
 
+### 7. Burst typing comes almost free — one 3-class detector beats a detect-then-classify cascade
+
+Run on Great Lakes 2026-11-14 (jobs `66091583` single, `66105153` 3-class).
+Dataset is the ASSA + catalog-gap build: 9,605 train / 783 val windows, 1,003
+boxes (Type II 152, III 784, V 67), 249 of them in val. `yolov8s.pt` init,
+two-stage (10 frozen epochs then full fine-tune), AdamW, 3 seeds per arm,
+early stop at 20–33 epochs.
+
+**Single-class (`burst`) detector, 3 seeds:**
+
+| Metric | 3-seed mean |
+|---|---|
+| AP@0.30 | 0.633 (σ 0.040) |
+| **AP@0.50** | **0.489** (σ 0.013) |
+| AP@0.75 | 0.213 (σ 0.005) |
+| **Detection rate** | **89%** (σ 2.6) |
+| **Median timing error** | **7.1 s** (σ 0.96) |
+| F1 (maxconf) | 0.625 (σ 0.010) |
+| False alarms/h | 0.263 (σ 0.121) |
+
+**3-class (II / III / V) detector, 3 seeds, per class:**
+
+| Class | n_gt (val) | AP@0.50 | Detection | Median \|Δt\| | F1 |
+|---|---|---|---|---|---|
+| Type II | 26 | 0.401 (σ 0.043) | 62% (σ 3.5) | 69.1 s (σ 13.6) | 0.553 |
+| Type III | 199 | 0.418 (σ 0.044) | 86% (σ 5.9) | 6.0 s (σ 0.8) | 0.560 |
+| Type V | 24 | 0.437 (σ 0.078) | 50% (σ 8.0) | 7.0 s (σ 0.9) | 0.553 |
+
+**Head-to-head on detection skill alone** (`evaluate.py --class-agnostic`, so
+the 3-class model is not penalised for typing a burst it did find; same val
+split, 3 seeds each). "Real" = |Δ| exceeds the pooled σ of the two arms, which
+with 3 seeds is a weak test — read it as suggestive, not significant.
+
+| Metric | Single-class | 3-class | Δ | Verdict |
+|---|---|---|---|---|
+| AP@0.30 | 0.633 ± 0.040 | 0.596 ± 0.021 | −0.037 | within noise |
+| **AP@0.50** | **0.489 ± 0.013** | **0.453 ± 0.029** | **−0.036** | **real** |
+| AP@0.75 | 0.213 ± 0.005 | 0.200 ± 0.016 | −0.013 | within noise |
+| **F1 (maxconf)** | **0.625 ± 0.010** | **0.587 ± 0.015** | **−0.037** | **real** |
+| Detection rate | 89% ± 2.6 | 86% ± 3.6 | −3.0 | within noise |
+| Median \|Δt\| | 7.1 s ± 0.96 | 7.5 s ± 0.98 | +0.4 | within noise |
+| False alarms/h | 0.263 ± 0.121 | 0.260 ± 0.085 | −0.003 | within noise |
+
+**Typing accuracy** (`evaluate.py --confusion`: boxes matched at IoU ≥ 0.5
+*ignoring* class, then scored on class — a burst found but typed wrong is a
+classification error, not a miss):
+
+| | macro | micro |
+|---|---|---|
+| seed 0 | 74.5% | 92.9% |
+| seed 1 | 84.3% | 92.9% |
+| seed 2 | 81.1% | 94.9% |
+| **mean** | **80.0%** | **93.6%** |
+
+Per-class recall over found boxes: Type II 77%, Type III 98%, Type V 65%.
+
+**Conclusion: one 3-class detector, not a detect-then-classify cascade.**
+Adding the type head costs ~0.036 AP@0.50 and ~0.037 F1 — a ~7% relative F1
+drop — while detection rate, localisation and false-alarm rate are
+statistically indistinguishable. In exchange it types each box at 93.6% micro
+accuracy. A separate crop classifier would have to beat 93.6% from the same
+~1,000 crops, with less context than the detector sees, and would add a second
+model plus a cascade in which detector errors propagate.
+
+The argument for the cascade was that it could also train on boxes the
+detector build discards — unreviewed catalog times are useless for localisation
+but their *type* is still valid. That would add ~594 Type III crops: the class
+already at 98%. It cannot add Type II or V, which are the weak classes and are
+already fully reviewed. **The extra data the cascade unlocks is exactly the
+data that is not needed.**
+
+**Two things the per-class table says about where the remaining error is:**
+
+- **Type V is an imbalance problem.** Its errors are overwhelmingly V→III
+  (7, 2, 7 across seeds) against 585 Type III vs 43 Type V training boxes.
+  Class-weighted loss or oversampling is the indicated fix.
+- **Type II is a localisation problem, not a detection problem.** 62%
+  detection but a median |Δt| of 69 s, against Type III's 6.0 s. Type II are
+  slow-drift events with diffuse onsets, so the onset *label* itself is
+  ambiguous; more boxes probably will not help, re-reviewing Type II onsets
+  would.
+
+**The label-quality ceiling from section 2 no longer binds this dataset.**
+Single-class reached AP@0.50 0.489 against the derived ceiling of 0.485, and
+AP@0.75 0.213 against 0.124. That ceiling was computed from the catalog's
++40 s systematic offset; this val split is mostly hand-corrected times, so the
+ceiling must be recomputed from the current boxes before it is quoted again.
+
+**Not like-for-like with section 1.** The val split changed (249 boxes
+including ASSA and catalog-gap events, vs 243 Arecibo-only), and the Phase 0
+`best.pt` is gone, so 0.489 cannot be read as an improvement over 0.402 —
+different data, not just a different model.
+
+**Infrastructure note.** Training off GPFS ran at 0.5–1.0 MB/s on 9,605
+200 KB PNGs — small-file metadata cost, not bandwidth — which made a 2-epoch
+smoke test time out at 30 minutes with the A40 idle, ~13 min/epoch. Staging a
+single tar to the compute node's local SSD (`detection/stage_tar.sbatch` +
+the staging block in `detection/train_greatlakes.sbatch`) took epoch time to
+**32 s**, a ~24× speedup, and per-seed wall time to 21–29 min.
+
 ## Claims that were falsified or overturned
 
 Kept on the record because they save the next person from repeating the work.
@@ -302,15 +402,22 @@ Listed explicitly so the results are not read as covering more than they do.
 
 - **No held-out test set.** `best.pt` is selected by early stopping on the
   validation set, so model selection and reporting share data; the numbers are
-  mildly optimistic.
+  mildly optimistic. This has got worse, not better: the same val split has now
+  scored six configurations (section 7) and is doing model selection as well as
+  reporting. Station-days that nothing has been tuned against need holding out
+  before any write-up.
 - **Own-station transfer is zero-shot only** — no fine-tuning was attempted.
   Fine-tuning on part of the 62 windows would likely improve it.
 - **Type III AP remains 0.33–0.42.** The labelling ceiling was located and
   explained, not removed.
 - **ASSA's 2,092 Type III boxes are unreviewed** and therefore excluded from
-  training (mixing unreviewed labels is a measured negative).
-- **No gap mining has been run on ASSA**, so its negative windows may contain
-  unlabelled bursts; they were excluded from Phase 2 entirely.
+  training (mixing unreviewed labels is a measured negative). The section 7
+  dataset uses only the reviewed ASSA subset plus confirmed gap events.
+- **The AP ceiling of section 2 is stale.** It was derived from the catalog's
+  +40 s offset, and section 7's labels are mostly hand-corrected, so the model
+  now scores above it. It needs recomputing from the current boxes.
+- **The 1,041 `zero_width_default` boxes** are fabricated widths, not measured
+  ones, and are still in the label CSVs.
 - **Own-station Type II/V samples are too few** (9 and 2), so the transfer result
   effectively covers Type III only.
 - **Own-station denoising is unsolved**; transfer currently runs on raw data.

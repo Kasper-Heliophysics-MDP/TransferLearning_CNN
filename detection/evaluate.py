@@ -134,6 +134,44 @@ def average_precision(matched: list[int], confs: list[float], n_gt: int) -> floa
     return float(np.sum(np.diff(rec) * prec[1:]))
 
 
+def confusion(gt: dict, preds: dict, min_overlap: float, n_classes: int):
+    """Class confusion over boxes matched WITHOUT regard to class.
+
+    Detection and classification have to be scored separately or they mask each
+    other: a burst that was found but typed wrong is a classification error, and
+    counting it as a miss would make a 3-class model look worse at detection
+    than a 1-class one trained on the same boxes. So the match here ignores
+    class entirely (highest-confidence prediction claims the best-overlapping
+    unused truth at IoU >= min_overlap), and only then is (true, predicted)
+    tallied.
+
+    Returns (matrix, missed) where matrix[t][p] counts truths of class t that a
+    prediction of class p claimed, and missed[t] counts truths nothing claimed.
+    missed is kept out of the matrix on purpose -- mixing "never found" into a
+    classification table is what makes such tables unreadable.
+    """
+    mat = [[0] * n_classes for _ in range(n_classes)]
+    missed = [0] * n_classes
+    for stem, g_rows in gt.items():
+        p_rows = sorted(preds.get(stem, []), key=lambda r: -r[1])
+        used = set()
+        for pc, _, p0, p1 in p_rows:
+            best, bi = 0.0, -1
+            for k, (gc, x0, x1) in enumerate(g_rows):
+                if k in used:
+                    continue
+                v = iou_1d(p0, p1, x0, x1)
+                if v > best:
+                    best, bi = v, k
+            if best >= min_overlap and bi >= 0:
+                used.add(bi)
+                mat[g_rows[bi][0]][pc] += 1
+        for k, (gc, _, _) in enumerate(g_rows):
+            if k not in used:
+                missed[gc] += 1
+    return mat, missed
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("weights"); ap.add_argument("data")
@@ -156,6 +194,14 @@ def main():
                          "deployable read: F1 0.311 -> 0.522 on v5_single. OFF by default so "
                          "every number recorded before 2026-08-14 stays comparable -- when "
                          "quoting a maxconf figure, say so, the two are far apart.")
+    ap.add_argument("--confusion", action="store_true",
+                    help="print a true-class x predicted-class matrix over boxes matched "
+                         "class-agnostically at IoU >= --min-overlap, plus per-class "
+                         "classification recall and macro accuracy. This is THE metric that "
+                         "decides a 3-class detector (Option 1) against a separate crop "
+                         "classifier (Option 2), because it separates 'found the burst' from "
+                         "'got the type right'. Meaningless with --class-agnostic, which "
+                         "throws the types away.")
     ap.add_argument("--window-s", type=float, default=900.0,
                     help="physical duration of one window, for converting normalized "
                          "offsets to seconds and counting false alarms per hour")
@@ -274,6 +320,67 @@ def main():
     print(f"\nfalse alarms: {total_fa} over {hours:.1f} h of val data = {total_fa/hours:.2f}/h")
     print("  (upper bound -- the catalog omits real bursts, so some are correct detections)")
 
+    # ---- class confusion -------------------------------------------------
+    if args.confusion:
+        if args.class_agnostic:
+            print("\n--confusion ignored: --class-agnostic already discarded the types")
+        else:
+            mat, missed = confusion(gt, preds, args.min_overlap, len(classes))
+            print(f"\nclass confusion (matched class-agnostically at IoU >= {args.min_overlap}):")
+            hdr = "true\\pred"
+            print(f"{hdr:>10s} " + " ".join(f"{c:>6s}" for c in classes)
+                  + f" {'missed':>7s} {'cls-rec':>8s}")
+            accs = []
+            for ti, tname in enumerate(classes):
+                row_matched = sum(mat[ti])
+                correct = mat[ti][ti]
+                # recall among FOUND boxes: the classifier is not charged for
+                # what the detector never located
+                acc = correct / row_matched if row_matched else float("nan")
+                accs.append(acc)
+                print(f"{tname:>10s} " + " ".join(f"{mat[ti][p]:6d}" for p in range(len(classes)))
+                      + f" {missed[ti]:7d} "
+                      + (f"{acc*100:7.0f}%" if row_matched else "      --"))
+            valid = [a for a in accs if a == a]
+            tot_m = sum(sum(r) for r in mat)
+            tot_c = sum(mat[i][i] for i in range(len(classes)))
+            print(f"  macro class accuracy (over found boxes): "
+                  f"{sum(valid)/len(valid)*100:.1f}%" if valid else "  macro: n/a")
+            print(f"  micro: {tot_c}/{tot_m} = {tot_c/max(tot_m,1)*100:.1f}%  "
+                  f"| {sum(missed)} truth box(es) never found")
+
+
+def demo():
+    """Self-check on confusion(), the only new logic here."""
+    # ground truth fed back in as perfect predictions -> diagonal, nothing missed
+    gt = {"a": [(0, 0.1, 0.2), (1, 0.5, 0.7)], "b": [(2, 0.3, 0.4)]}
+    preds = {k: [(c, 0.9, x0, x1) for c, x0, x1 in v] for k, v in gt.items()}
+    mat, missed = confusion(gt, preds, 0.1, 3)
+    assert mat == [[1, 0, 0], [0, 1, 0], [0, 0, 1]], mat
+    assert missed == [0, 0, 0], missed
+
+    # a found-but-mistyped box is confusion, NOT a miss -- the distinction the
+    # whole flag exists for
+    preds = {"a": [(1, 0.9, 0.1, 0.2)], "b": []}
+    mat, missed = confusion({"a": [(0, 0.1, 0.2)], "b": []}, preds, 0.1, 3)
+    assert mat[0][1] == 1 and sum(missed) == 0, (mat, missed)
+
+    # a box that does not overlap is a miss, not a misclassification
+    mat, missed = confusion({"a": [(0, 0.1, 0.2)]}, {"a": [(0, 0.9, 0.8, 0.9)]}, 0.1, 3)
+    assert mat == [[0] * 3] * 3 and missed == [1, 0, 0], (mat, missed)
+
+    # two predictions, one truth: the higher-confidence one claims it, the
+    # other must not double-count against a second (nonexistent) truth
+    mat, missed = confusion({"a": [(1, 0.4, 0.6)]},
+                            {"a": [(1, 0.9, 0.4, 0.6), (2, 0.5, 0.41, 0.59)]}, 0.1, 3)
+    assert mat[1][1] == 1 and mat[1][2] == 0 and missed == [0, 0, 0], (mat, missed)
+
+    print("demo OK")
+
 
 if __name__ == "__main__":
-    main()
+    import sys
+    if "--demo" in sys.argv:
+        demo()
+    else:
+        main()

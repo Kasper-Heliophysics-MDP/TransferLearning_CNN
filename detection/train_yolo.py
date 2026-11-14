@@ -75,6 +75,11 @@ def main():
                     help="initial LR for the full fine-tune. Both LRs were hard-coded at these "
                          "values through every experiment so far, i.e. the search space has "
                          "never been entered -- they are a starting guess, not a tuned result.")
+    ap.add_argument("--save-period", type=int, default=-1,
+                    help="also save epoch<N>.pt every N epochs. ultralytics only keeps "
+                         "last.pt and best.pt by default, so without this there is nothing "
+                         "to evaluate mid-training: 'best' is whichever epoch won on ITS "
+                         "metric, which is not necessarily the one you want to ship. -1 = off.")
     ap.add_argument("--patience", type=int, default=100,
                     help="early-stop after this many epochs without val improvement. "
                          "The first Phase 1 run peaked ~3 epochs into stage 2 and then only "
@@ -106,6 +111,7 @@ def main():
                   device=args.device, project=args.project, exist_ok=True,
                   patience=args.patience, rect=args.rect, seed=args.seed,
                   optimizer=args.optimizer, workers=args.workers,
+                  save_period=args.save_period, plots=True,
                   fliplr=0.0, flipud=0.0, mosaic=0.0, degrees=0.0,
                   shear=0.0, perspective=0.0, scale=0.0, translate=0.0)
 
