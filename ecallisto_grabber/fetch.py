@@ -142,33 +142,45 @@ def _list_day_urls(year: int, month: int, day: int) -> List[str]:
     return out
 
 
+def decode_fits(fits_bytes: bytes, url: str = "") -> Optional[FitsFile]:
+    """Decode one UNcompressed e-Callisto FITS file from memory.
+
+    Split out of download_fits so other callers (the website's detect(), which
+    gets an uploaded file rather than an archive URL) decode with exactly the
+    code that built the training windows. Returns None when the frequency axis
+    can't be calibrated, as before; any other parse failure RAISES -- callers
+    that want skip-on-error (the scraper) wrap it, see download_fits.
+    """
+    with fits.open(io.BytesIO(fits_bytes)) as hdul:
+        data = np.array(hdul[0].data)
+        header = hdul[0].header
+        freq_mhz = np.array(hdul[1].data[0][1], dtype=float) if len(hdul) > 1 else None
+        if freq_mhz is None or len(freq_mhz) != data.shape[0]:
+            # fall back: can't calibrate this file's frequency axis reliably
+            return None
+        sample_interval_s = float(header.get("CDELT1", np.nan))
+        date_obs = datetime.strptime(header.get("DATE-OBS", header.get("DATE")), "%Y/%m/%d").date()
+        t0 = _parse_hms(header.get("TIME-OBS", "00:00:00"), date_obs)
+        t1 = _parse_hms(header.get("TIME-END", "00:00:00"), date_obs)
+        if t1 < t0:
+            t1 += timedelta(days=1)
+        return FitsFile(
+            url=url,
+            data=data,
+            freq_mhz=freq_mhz,
+            sample_interval_s=sample_interval_s,
+            time_obs=t0,
+            time_end=t1,
+        )
+
+
 def download_fits(url: str, timeout: int = 30) -> Optional[FitsFile]:
     """Download and decode one .fit.gz file. Returns None on any parse failure
     (a handful of files on the archive are truncated/corrupt; skip rather than crash)."""
     try:
         r = _get_with_retry(url, timeout=timeout)
         with gzip.GzipFile(fileobj=io.BytesIO(r.content)) as gz:
-            with fits.open(io.BytesIO(gz.read())) as hdul:
-                data = np.array(hdul[0].data)
-                header = hdul[0].header
-                freq_mhz = np.array(hdul[1].data[0][1], dtype=float) if len(hdul) > 1 else None
-                if freq_mhz is None or len(freq_mhz) != data.shape[0]:
-                    # fall back: can't calibrate this file's frequency axis reliably
-                    return None
-                sample_interval_s = float(header.get("CDELT1", np.nan))
-                date_obs = datetime.strptime(header.get("DATE-OBS", header.get("DATE")), "%Y/%m/%d").date()
-                t0 = _parse_hms(header.get("TIME-OBS", "00:00:00"), date_obs)
-                t1 = _parse_hms(header.get("TIME-END", "00:00:00"), date_obs)
-                if t1 < t0:
-                    t1 += timedelta(days=1)
-                return FitsFile(
-                    url=url,
-                    data=data,
-                    freq_mhz=freq_mhz,
-                    sample_interval_s=sample_interval_s,
-                    time_obs=t0,
-                    time_end=t1,
-                )
+            return decode_fits(gz.read(), url=url)
     except Exception as e:
         print(f"    [fetch] skipping {url}: {e}")
         return None
