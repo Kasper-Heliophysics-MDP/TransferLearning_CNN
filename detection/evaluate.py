@@ -178,6 +178,14 @@ def main():
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--rect", action="store_true")
     ap.add_argument("--conf", type=float, default=0.001)
+    ap.add_argument("--nms-iou", type=float, default=None,
+                    help="NMS IoU threshold. Default None leaves ultralytics' own "
+                         "predict default (0.5 as of 8.4.x) untouched, so previously "
+                         "reported AP numbers stay reproducible -- do not hard-code a "
+                         "value here. Bursts rarely overlap in time (36 of 43 "
+                         "within-window label pairs in val do not overlap at all), so "
+                         "a lower value such as 0.3 suppresses the duplicate boxes the "
+                         "model emits on a single burst. See detection/INFERENCE.md.")
     ap.add_argument("--min-overlap", type=float, default=0.1,
                     help="minimum IoU for the operational 'detected' test -- not the AP "
                          "threshold. Guards against a box that merely grazes the truth.")
@@ -225,11 +233,14 @@ def main():
           f"{sum(len(v) for v in gt.values())} ground-truth boxes")
 
     model = YOLO(args.weights)
+    # only pass iou when asked, so the library default is preserved exactly
+    nms_kw = {} if args.nms_iou is None else {"iou": args.nms_iou}
     preds = {}
     for i in range(0, len(images), 32):
         batch = images[i:i + 32]
         for path, res in zip(batch, model.predict(batch, conf=args.conf, imgsz=args.imgsz,
-                                                   rect=args.rect, verbose=False)):
+                                                   rect=args.rect, verbose=False,
+                                                   **nms_kw)):
             rows = []
             for b in res.boxes:
                 x1, _, x2, _ = b.xyxyn[0].tolist()

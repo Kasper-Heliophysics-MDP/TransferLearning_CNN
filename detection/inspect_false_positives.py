@@ -57,6 +57,14 @@ def main():
     ap.add_argument("weights"); ap.add_argument("dataset_dir"); ap.add_argument("out_dir")
     ap.add_argument("--n", type=int, default=40)
     ap.add_argument("--conf", type=float, default=0.05)
+    ap.add_argument("--nms-iou", type=float, default=0.3,
+                    help="NMS IoU threshold: a box is dropped only if it overlaps "
+                         "a higher-scoring box of the SAME class by more than "
+                         "this. ultralytics' own predict default is 0.5, which "
+                         "leaves several boxes on one burst; 0.3 suppresses them. "
+                         "Safe here because real bursts are separated in time -- "
+                         "36 of 43 within-window label pairs in val do not overlap "
+                         "at all. See detection/INFERENCE.md.")
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--window-s", type=float, default=900.0)
     ap.add_argument("--zoom-s", type=float, default=150.0)
@@ -77,7 +85,7 @@ def main():
     fps = []
     for i in range(0, len(images), 32):
         batch = images[i:i + 32]
-        for path, res in zip(batch, model.predict(batch, conf=args.conf, imgsz=args.imgsz, verbose=False)):
+        for path, res in zip(batch, model.predict(batch, conf=args.conf, imgsz=args.imgsz, iou=args.nms_iou, verbose=False)):
             stem = os.path.basename(path)[:-4]
             g = gt.get(stem, [])
             for b in res.boxes:

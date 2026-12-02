@@ -30,6 +30,14 @@ def main():
     ap.add_argument("weights"); ap.add_argument("dataset_dir"); ap.add_argument("out")
     ap.add_argument("--split", default="val"); ap.add_argument("--n", type=int, default=10)
     ap.add_argument("--conf", type=float, default=0.25)
+    ap.add_argument("--nms-iou", type=float, default=0.3,
+                    help="NMS IoU threshold: a box is dropped only if it overlaps "
+                         "a higher-scoring box of the SAME class by more than "
+                         "this. ultralytics' own predict default is 0.5, which "
+                         "leaves several boxes on one burst; 0.3 suppresses them. "
+                         "Safe here because real bursts are separated in time -- "
+                         "36 of 43 within-window label pairs in val do not overlap "
+                         "at all. See detection/INFERENCE.md.")
     ap.add_argument("--only-positive", action="store_true")
     args = ap.parse_args()
 
@@ -57,7 +65,7 @@ def main():
             ax.text((cx - w / 2) * W, H * 0.10, NAMES[int(c)], color="lime", fontsize=8, weight="bold")
         n_gt += len(gts)
 
-        r = model.predict(ip, conf=args.conf, verbose=False)[0]
+        r = model.predict(ip, conf=args.conf, iou=args.nms_iou, verbose=False)[0]
         for b in r.boxes:
             x1, _, x2, _ = b.xyxyn[0].tolist()
             cf = float(b.conf); cl = int(b.cls)
